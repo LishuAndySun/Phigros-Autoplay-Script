@@ -67,3 +67,31 @@ def clamp_events_to_device(ans, device_size):
                 out.append(ev)
         ans[ms] = out
     return clamped
+
+
+def device_nf_hits(events, info, blocks):
+    """按最终设备事件逐毫秒复核按住位置。输出零扩边冲突的连续区间。"""
+    scale = info['scale_factor']
+    active = {}
+    windows = []
+    for t, batch in sorted(events.items()):
+        for event in batch:
+            pid = event.pointer
+            if pid in active:
+                start, x, y = active.pop(pid)
+                first = None
+                for ms in range(start, t):
+                    if blocks.blocked(x, y, ms / 1000, 0):
+                        if first is None:
+                            first = ms
+                    elif first is not None:
+                        windows.append((pid, first, ms))
+                        first = None
+                if first is not None:
+                    windows.append((pid, first, t))
+            if event.action.name != 'UP':
+                x, y = event.pos
+                if info['mirror']:
+                    x = info['device'][0] - 1 - x
+                active[pid] = t, (x - info['xoffset']) / scale, y / scale
+    return windows

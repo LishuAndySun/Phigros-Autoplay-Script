@@ -119,54 +119,24 @@ class BlockArea:
     @staticmethod
     def _ease(kind: int, progress: float) -> float:
         progress = min(1.0, max(0.0, progress))
-        def family_value(family: int, value: float) -> float:
-            if family == 0:
-                return 1 - math.cos(value * math.pi / 2)
-            if family == 1:
-                return value * value
-            if family == 2:
-                return value ** 3
-            if family == 3:
-                return value ** 4
-            if family == 4:
-                return value ** 5
-            if family == 5:
-                return 2 ** (10 * (value - 1))
-            if family == 6:
-                return 1 - math.sqrt(max(0.0, 1 - value * value))
-            if family == 7:
-                return (2.70158 * value - 1.70158) * value * value
-            if family == 8:
-                return -(2 ** (10 * value - 10)) * math.sin((value * 10 - 10.75) * (2 * math.pi / 3))
-            x = 1 - value
-            if x < 1 / 2.75:
-                bounce = 7.5625 * x * x
-            elif x < 2 / 2.75:
-                bounce = 7.5625 * (x - 1.5 / 2.75) ** 2 + .75
-            elif x < 2.5 / 2.75:
-                bounce = 7.5625 * (x - 2.25 / 2.75) ** 2 + .9375
-            else:
-                bounce = 7.5625 * (x - 2.625 / 2.75) ** 2 + .984375
-            return 1 - bounce
-
+        # blockAreaList 使用独立的缓动编号。每段取起始关键帧的编号。
         def sample(value: float) -> float:
-            if kind == 0:
+            if kind == 13:
                 return 0.0
-            if kind == 1:
+            if kind == 14:
                 return 1.0
-            if kind == 2:
+            if not 1 <= kind <= 12:
                 return value
-            family, mode = divmod(kind - 3, 3)
-            if not 0 <= family <= 9:
-                return value
+            group, mode = divmod(kind - 1, 3)
+            power = group + 2
             if mode == 0:
-                return family_value(family, value)
+                return value ** power
             if mode == 1:
-                return 1 - family_value(family, 1 - value)
-            doubled = value * 2
-            if doubled < 1:
-                return family_value(family, doubled) / 2
-            return 1 - family_value(family, 2 - doubled) / 2
+                return 1 - (1 - value) ** power
+            if value < .5:
+                return (2 * value) ** power / 2
+            return 1 - (2 - 2 * value) ** power / 2
+
         lower = min(99, int(progress * 100))
         fraction = progress * 100 - lower
         return sample(lower / 100) * (1 - fraction) + sample((lower + 1) / 100) * fraction

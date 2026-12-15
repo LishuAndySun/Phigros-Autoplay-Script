@@ -54,6 +54,35 @@ class ChartImportTests(unittest.TestCase):
             chart = Chart.from_dict(json.loads(output.read_text()))
             self.assertEqual(chart.notes_count, 740)
 
+    def test_rpe150_is_routed_to_the_lenient_converter(self):
+        from chart_import import convert_chart_file
+
+        root = Path.cwd()
+        source = root / 'Assets' / 'Tracks' / '[Phira]Megamix.Plum.0' / 'Chart_SP_IC.json'
+        if not source.exists():
+            self.skipTest('RPE 150 sample is not present')
+        with tempfile.TemporaryDirectory(dir=root) as directory:
+            output = Path(directory) / 'Chart_SP.json'
+            notices = convert_chart_file(source, output)
+            chart = Chart.from_dict(json.loads(output.read_text()))
+            self.assertEqual(len(chart.judge_lines), 154)
+            self.assertEqual(chart.notes_count, 5238)
+            self.assertTrue(any(notice.startswith('easing_linearised') for notice in notices))
+            self.assertFalse(any('UnsupportedVersion' in notice for notice in notices))
+
+    def test_rpe160_still_uses_the_strict_converter(self):
+        from chart_import import _rpe_version
+
+        rpe = local_source(OUTPUT / 'DS_AT.rpe.json').decode('utf-8-sig')
+        self.assertEqual(_rpe_version(rpe), 160)
+
+    def test_non_rpe_payloads_report_no_version(self):
+        from chart_import import _rpe_version
+
+        self.assertIsNone(_rpe_version('0\nbp 0 120\n'))
+        self.assertIsNone(_rpe_version('[1, 2, 3]'))
+        self.assertIsNone(_rpe_version('{"META": 5}'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -104,6 +104,23 @@ class CapOverflowTests(unittest.TestCase):
 
 
 class MinPressTests(unittest.TestCase):
+    def test_idle_release_and_reuse_do_not_overlap(self):
+        alloc = PointerAllocator(max_pointers_count=1, max_pointers=1)
+        blocks = empty_blocks()
+        alloc.allocate(tap(1000, blocks))
+        alloc.allocate(make_frame(1000 + release_ms, blocks))
+        alloc.allocate(tap(1000 + release_ms + 1, blocks))
+        alloc.done()
+        events = [(t, e.action) for t, batch in sorted(alloc.events.items()) for e in batch]
+        self.assertEqual(events, [(1000, TouchAction.DOWN), (1040, TouchAction.UP),
+                                  (1301, TouchAction.DOWN), (1341, TouchAction.UP)])
+
+    def test_done_preserves_minimum_press_after_last_frame(self):
+        alloc = PointerAllocator(max_pointers_count=1, max_pointers=1)
+        alloc.allocate(tap(1000, empty_blocks()))
+        alloc.done()
+        self.assertEqual([t for t, _ in events_of(alloc, TouchAction.UP)], [1040])
+
     def test_press_locked_pointer_not_reused_before_min_press(self):
         """按压于 t=1000，t=1000+MIN_PRESS_MS-1 时不得复用该指针（cap=1 时应跳过）"""
         alloc = PointerAllocator(max_pointers_count=1, max_pointers=1)

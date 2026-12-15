@@ -1,23 +1,12 @@
-"""激进的指针规划算法（algo3beta1：独立实验分支，algo3 不做修改，但现已合并NF算法，后期会开发algo3beta2）
-这种算法把hold拆分成一个tap和若干个drag，各自规划
-
-实验分支新增：
-  - FLICK 轨迹以 1 ms 步长做 NF 判定（algo3 为 5 ms 采样）
-  - DRAG/HOLD 延续的 DOWN 与每个 MOVE 在其自身时刻做 NF 校验，并记录违规
-
-噪域规则：
-  - TAP/FLICK 的触点必须落在噪域外，且到判定线的垂直距离 >= MIN_DIST，
-    迁移距离不超过 MAX_RELOCATION_DISTANCE；找不到合法点时跳过该音符并记录原因。
-  - HOLD 的 DRAG/MOVE 严格跟随判定线目标点，不做任何噪域避让与位置偏移，
-    其噪域冲突作为已知约束单独统计。
-"""
+"""按音符规划多指触控，按毫秒校验动态噪域和设备边界。"""
 import math
+from itertools import chain
 from enum import Enum
 from sys import stdout
 from typing import Optional, Iterator, Union
 
-from block_area import (BlockAreas, MARGIN, MIN_DIST, MAX_RELOCATION_DISTANCE, PlacementFailure,
-                        judge_line_ends, margin_at, nearby_points, point_line_distance)
+from block_area import (BlockAreas, MIN_DIST, MAX_RELOCATION_DISTANCE, PlacementFailure,
+                        judge_line_ends, margin_at, point_line_distance)
 from chart import Chart
 from note import Note
 from utils import recalc_pos
@@ -40,6 +29,8 @@ class SimpleNote:
         self.angle = angle
         self.line = line
         self.note_id = note_id
+        self.press_ms = MIN_PRESS_MS
+        self.planned = None
 
 
 class Frame:
@@ -58,7 +49,7 @@ class Frame:
     def add(self, note_type: int, pos: tuple[float, float], angle: float,
             line: Optional[tuple[tuple[float, float], tuple[float, float]]] = None, note_id: int = -1):
         pos = recalc_pos(pos, math.sin(angle), math.cos(angle))
-        # HOLD 的 DRAG 采样严格跟随判定线，不做噪域避让；
+        # 避让统一交给分配器。
         # TAP/FLICK 的位置避也让 PointerAllocator 在知道按压时长后再做，
         # 这里只负责把角度换算后的目标位置交出去。
         self.unallocated[note_type - 1].append(
@@ -180,62 +171,54 @@ def path_nf_violations(blocks: BlockAreas, t_start_ms: int, t_end_ms: int,
     return hits
 
 
-def find_clear_press(blocks: BlockAreas, t_ms: int, pos: tuple[float, float], duration: int,
-                     line: Optional[tuple[tuple[float, float], tuple[float, float]]] = None,
-                     min_dist: float = 0.0, nx_dir: float = 0.0, ny_dir: float = 1.0,
-                     max_relocation: float = MAX_RELOCATION_DISTANCE
-                     ) -> tuple[Optional[tuple[float, float]], Optional[PlacementFailure]]:
-    """寻找整个按压期间都合法的静止点，失败时返回明确的失败原因"""
-    return blocks.search_point(pos, t_ms / 1000, nx_dir, ny_dir, line, min_dist,
-                               max_relocation, duration=duration)
+class DeviceField:
+    """同时检查逻辑点及最终设备像素，避免取整和 VNF 二次移动破坏避让。"""
+    def __init__(self, blocks, size, edge):
+        self.blocks = blocks
+        self.width, self.height = size
+        self.scale = self.height / 720
+        self.offset = (self.width - self.height * 16 // 9) // 2
+        self.edge = edge
+
+    def blocked(self, x, y, t, margin):
+        px = self.offset + round(x * self.scale)
+        py = round(y * self.scale)
+        if not (0 <= px < self.width and self.edge <= py <= min(self.height-1, self.height-self.edge)):
+            return True
+        return (self.blocks.blocked(x, y, t, margin) or
+                self.blocks.blocked((px-self.offset)/self.scale, py/self.scale, t, margin))
 
 
-def find_clear_flick(blocks: BlockAreas, t_ms: int, note: 'SimpleNote',
-                     min_dist: float = 0.0, max_relocation: float = MAX_RELOCATION_DISTANCE
-                     ) -> tuple[Optional[tuple[float, float, float, float]], Optional[PlacementFailure]]:
-    """寻找滑动起点(允许反向)，使整条轨迹合法；失败时返回明确的失败原因"""
-    alpha = note.angle
-    dx, dy = math.sin(alpha) * flick_scale_factor, math.cos(alpha) * flick_scale_factor
-    duration = flick_end - flick_start
-    reason: Optional[PlacementFailure] = None
-
-    def try_origin(x0: float, y0: float) -> Optional[tuple[float, float, float, float]]:
-        for sign in (1, -1):
-            if flick_path_clear(blocks, t_ms, x0, y0, sign * dx, sign * dy, note.line, min_dist):
-                return x0, y0, sign * dx, sign * dy
-        return None
-
-    found = try_origin(*note.pos)
-    if found is not None:
-        return found, None
-
-    # 先用 search_point 找轨迹起点附近的合法静止点，再在起点邻域内尝试两个方向
-    start, fail = blocks.search_point(note.pos, t_ms / 1000, -math.sin(alpha), math.cos(alpha),
-                                      note.line, min_dist, max_relocation, duration=duration)
-    if start is not None:
-        found = try_origin(*start)
-        if found is not None:
-            return found, None
-        reason = PlacementFailure.NO_VALID_POSITION
-    else:
-        reason = fail
-
-    # 由近及远兜底：逐点检查整条轨迹
-    for x0, y0 in nearby_points(*note.pos, max_radius=max_relocation):
-        if math.hypot(x0 - note.pos[0], y0 - note.pos[1]) > max_relocation:
+# 沿用 match 的 100px 切向容差，留出设备取整空间。
+def _strip(pos, nx, ny, limit, step=4):
+    x, y = pos
+    for tangent in [0] + [sign*d for d in range(8, 97, 8) for sign in (1, -1)]:
+        if abs(tangent) > limit:
             continue
-        found = try_origin(x0, y0)
-        if found is not None:
-            return found, None
-    if reason is None:
-        # 邻域内轨迹均不合法，检查是否存在「有解但超出迁移上限」的情况
-        for x0, y0 in nearby_points(*note.pos, max_radius=float('inf')):
-            if math.hypot(x0 - note.pos[0], y0 - note.pos[1]) <= max_relocation:
-                continue
-            if try_origin(x0, y0) is not None:
-                return None, PlacementFailure.RELOCATION_LIMIT_EXCEEDED
-        reason = PlacementFailure.NO_VALID_POSITION
-    return None, reason
+        radius = math.sqrt(limit**2 - tangent**2)
+        yield from _normal_candidates(x + tangent*ny, y - tangent*nx, nx, ny, 1, radius, step)
+
+
+def find_clear_press(blocks, t_ms, pos, duration, line=None, min_dist=0.0,
+                     nx_dir=0.0, ny_dir=1.0, max_relocation=MAX_RELOCATION_DISTANCE):
+    for x, y in _strip(pos, nx_dir, ny_dir, max_relocation):
+        if not (0 <= x <= 1280 and 0 <= y <= 720):
+            continue
+        if line and point_line_distance((x, y), line) < min_dist:
+            continue
+        if all(_point_clear(blocks, tt, x, y) for tt in range(t_ms, t_ms + duration + 1)):
+            return (x, y), None
+    return None, PlacementFailure.NO_VALID_POSITION
+
+
+def find_clear_flick(blocks, t_ms, note, min_dist=0.0, max_relocation=MAX_RELOCATION_DISTANCE):
+    nx, ny = -math.sin(note.angle), math.cos(note.angle)
+    for x, y in _strip(note.pos, nx, ny, max_relocation):
+        for sign in (1, -1):
+            dx, dy = sign * nx * flick_scale_factor, sign * ny * flick_scale_factor
+            if flick_path_clear(blocks, t_ms, x, y, dx, dy, note.line, min_dist):
+                return (x, y, dx, dy), None
+    return None, PlacementFailure.NO_VALID_POSITION
 
 
 class PointerAllocator:
@@ -260,6 +243,7 @@ class PointerAllocator:
         self.tags: dict[tuple[int, int], tuple[int, float]] = {}  # (pointer, DOWN ms) -> (note type, normal angle)
         self.last_pos: dict[int, tuple[int, float, float]] = {}  # pointer id -> (ms, x, y) of last sent event
         self.drag_failures: list[tuple[int, int, float, float, int]] = []  # (ms, note type, x, y, pointer id)
+        self.live_notes = {}
         self.guard_moves = 0
         self.guard_failures = 0
         self.created_count = 0
@@ -364,8 +348,9 @@ class PointerAllocator:
         """按下 TAP。先验证落点，合法后才取得指针，避免无效音符产生多余指针；
         无合法点或指针上限耗尽时记录到 skipped，返回 False 且不发送任何事件"""
         original = note.pos
-        found, reason = find_clear_press(blocks, self.now, original, release_ms, note.line, MIN_DIST,
-                                         -math.sin(note.angle), math.cos(note.angle))
+        found, reason = (note.planned, None) if note.planned else find_clear_press(
+            blocks, self.now, original, note.press_ms, note.line, MIN_DIST,
+            -math.sin(note.angle), math.cos(note.angle))
         if found is None:
             self._skip(note, reason or PlacementFailure.NO_VALID_POSITION)
             return False
@@ -381,7 +366,7 @@ class PointerAllocator:
         """执行 FLICK。先验证轨迹，合法后才取得指针；失败时记录到 skipped 且不发送任何事件"""
         duration = flick_end - flick_start
         alpha = note.angle
-        dx, dy = math.sin(alpha) * flick_scale_factor, math.cos(alpha) * flick_scale_factor
+        dx, dy = -math.sin(alpha) * flick_scale_factor, math.cos(alpha) * flick_scale_factor
         x0, y0 = note.pos
         if not flick_path_clear(blocks, self.now, x0, y0, dx, dy, note.line, MIN_DIST):
             found, reason = find_clear_flick(blocks, self.now, note, MIN_DIST)
@@ -424,17 +409,17 @@ class PointerAllocator:
         tx, ty = note.pos
         previous = (prev[1], prev[2]) if prev is not None else None
         nx, ny = -math.sin(note.angle), math.cos(note.angle)
-        projection = 0.0 if previous is None else (previous[0] - tx) * nx + (previous[1] - ty) * ny
-        preferred_side = -1 if projection < 0 else 1
-        max_steps = int(DRAG_MAX_RELOCATION // DRAG_SEARCH_STEP)
-        candidates = ((0, 0), *((side * distance, side)
-                      for distance in range(1, max_steps + 1)
-                      for side in (preferred_side, -preferred_side)))
-        for offset_steps, _ in candidates:
-            x = tx + offset_steps * DRAG_SEARCH_STEP * nx
-            y = ty + offset_steps * DRAG_SEARCH_STEP * ny
-            if _point_clear(blocks, self.now, x, y):
+        edge_fallback = None
+        for x, y in _follow_candidates(tx, ty, nx, ny, previous):
+            if not _point_clear(blocks, self.now, x, y):
+                continue
+            # 两侧通道收窄时，优先迁入已有余量的内侧通道，保留边缘作兜底。
+            if previous is None or margin_at(self.now / 1000) <= x <= 1280 - margin_at(self.now / 1000):
                 return x, y
+            if edge_fallback is None:
+                edge_fallback = x, y
+        if edge_fallback is not None:
+            return edge_fallback
         self.drag_failures.append((self.now, note.note_type, tx, ty, -1))
         return None
 
@@ -458,29 +443,49 @@ class PointerAllocator:
                 next_time, next_event = sequence[index + 1]
                 if note_type == Note.FLICK and timestamp < next_time and next_time - timestamp <= flick_step:
                     continue
-                nx, ny = -math.sin(angle), math.cos(angle)
                 x, y = event.pos
-                origin_x, origin_y = event.pos
-                side_projection = (x - origin_x) * nx + (y - origin_y) * ny
-                preferred_side = -1 if side_projection < 0 else 1
+                last_move = timestamp
                 for scan_time in range(timestamp + 1, next_time):
                     if _point_clear(blocks, scan_time, x, y):
                         continue
                     hold_end = min(next_time - 1, scan_time + GUARD_HOLD_MS)
-                    candidates = _normal_candidates(origin_x, origin_y, nx, ny, preferred_side,
-                                                    DRAG_MAX_RELOCATION, DRAG_SEARCH_STEP)
-                    candidates = iter(list(candidates) + list(_normal_candidates(
-                        origin_x, origin_y, nx, ny, -preferred_side,
-                        DRAG_MAX_RELOCATION, DRAG_SEARCH_STEP))[1:])
-                    for candidate_x, candidate_y in candidates:
-                        if all(_point_clear(blocks, check_time, candidate_x, candidate_y)
-                               for check_time in range(scan_time, hold_end + 1)):
-                            x, y = candidate_x, candidate_y
-                            self._insert(scan_time, TouchEvent((x, y), TouchAction.MOVE, pointer_id))
-                            self.guard_moves += 1
-                            break
-                    else:
+                    live = self.live_notes.get((pointer_id, scan_time))
+                    current_angle = live.angle if live else angle
+                    nx, ny = -math.sin(current_angle), math.cos(current_angle)
+                    origin = live.pos if live else event.pos
+                    candidates = _follow_candidates(*origin, nx, ny, (x, y)) if live else _normal_candidates(
+                        *origin, nx, ny, 1, GUARD_MAX_RELOCATION, DRAG_SEARCH_STEP)
+                    # 横向扫过整条法线时，允许在匹配容差内沿切向小幅移动。
+                    tangent = ((origin[0] + d * ny, origin[1] - d * nx)
+                               for r in range(8, 97, 8) for d in (r, -r))
+                    # 若没有能撑完整段的点，先走安全时间最长的点，下一毫秒继续扫描。
+                    best, best_end = None, scan_time - 1
+                    for candidate in chain(candidates, tangent):
+                        until = scan_time
+                        while until <= hold_end and _point_clear(blocks, until, *candidate):
+                            until += 1
+                        if until - 1 > best_end:
+                            best, best_end = candidate, until - 1
+                            if best_end == hold_end:
+                                break
+                    if best is None:
                         self.guard_failures += 1
+                        continue
+                    # 明确最后一个仍安全的位置，避免提前插值穿过横向扫动的噪域。
+                    if (scan_time > last_move + 1 and
+                            _point_clear(blocks, scan_time - 1, x, y) and
+                            not _segment_clear(blocks, last_move, (x, y), scan_time, best)):
+                        self._insert(scan_time - 1, TouchEvent((x, y), TouchAction.MOVE, pointer_id))
+                        self.guard_moves += 1
+                    last_move = scan_time
+                    x, y = best
+                    self._insert(scan_time, TouchEvent(best, TouchAction.MOVE, pointer_id))
+                    self.guard_moves += 1
+                # 两个分离通道之间没有连续安全路径。标明旧位置保持到切换前一毫秒。
+                if (next_event.action == TouchAction.MOVE and next_time > last_move + 1
+                        and not _segment_clear(blocks, last_move, (x, y), next_time, next_event.pos)):
+                    self._insert(next_time - 1, TouchEvent((x, y), TouchAction.MOVE, pointer_id))
+                    self.guard_moves += 1
                 if next_event.action == TouchAction.UP:
                     self.events[next_time] = [
                         TouchEvent((x, y), item.action, item.pointer) if item is next_event else item
@@ -510,6 +515,7 @@ class PointerAllocator:
         # 步骤3：分配drag（沿用步骤0的一对一匹配结果；预留指针未被tap/flick占用）
         for note, pointer in zip(drag_notes, matched):
             if pointer is not None:
+                self.live_notes[pointer.id, self.now] = note
                 pointer.note = note
                 pointer.age = 0
                 if self.now - pointer.sent_at >= drag_step:
@@ -530,7 +536,7 @@ class PointerAllocator:
         # 步骤4：抬起长时间空闲的指针
         for pointer in self.pointers:
             if pointer.note is not None and pointer.age >= release_ms:
-                self._insert(self.now - pointer.age + 1, TouchEvent(self._last_xy(pointer), TouchAction.UP, pointer.id))
+                self._insert(self._release_at(pointer), TouchEvent(self._last_xy(pointer), TouchAction.UP, pointer.id))
                 pointer.note = None
 
         self.peak_active = max(self.peak_active, sum(1 for p in self.pointers if p.note is not None))
@@ -540,7 +546,8 @@ class PointerAllocator:
         # 释放仍按住的指针，避免结束后残留按下状态
         for pointer in self.pointers:
             if pointer.note is not None:
-                self._insert(self.now - pointer.age + 1, TouchEvent(self._last_xy(pointer), TouchAction.UP, pointer.id))
+                release_at = max(self.now - pointer.age + 1, pointer.pressed_at + MIN_PRESS_MS)
+                self._insert(release_at, TouchEvent(self._last_xy(pointer), TouchAction.UP, pointer.id))
                 pointer.note = None
         if self.last_timestamp is not None:
             self._guard_static(self.blocks)
@@ -561,6 +568,26 @@ def _normal_candidates(x: float, y: float, nx: float, ny: float, side: int,
     for i in range(1, int(max_relocation // step) + 1):
         for s in (side, -side):
             yield x + s * i * step * nx, y + s * i * step * ny
+
+
+def _follow_candidates(x, y, nx, ny, previous):
+    """从上一触点在当前法线上的投影开始，优先沿用同一侧的安全区。"""
+    if previous is None:
+        yield from _normal_candidates(x, y, nx, ny, 1, DRAG_MAX_RELOCATION, DRAG_SEARCH_STEP)
+        return
+    projection = (previous[0] - x) * nx + (previous[1] - y) * ny
+    if projection == 0:
+        yield from _normal_candidates(x, y, nx, ny, 1, DRAG_MAX_RELOCATION, DRAG_SEARCH_STEP)
+        return
+    if abs(projection) <= DRAG_MAX_RELOCATION:
+        yield x + projection * nx, y + projection * ny
+    limit = int(DRAG_MAX_RELOCATION // DRAG_SEARCH_STEP)
+    center = max(-limit, min(limit, round(projection / DRAG_SEARCH_STEP)))
+    for radius in range(limit + abs(center) + 1):
+        for index in ((center,) if radius == 0 else (center - radius, center + radius)):
+            if abs(index) <= limit:
+                offset = index * DRAG_SEARCH_STEP
+                yield x + nx * offset, y + ny * offset
 
 
 def _point_clear(blocks: BlockAreas, t_ms: int, x: float, y: float) -> bool:
@@ -621,8 +648,12 @@ def validate_pointer_paths(blocks: BlockAreas, events: dict[int, list[TouchEvent
 
 
 def solve(chart: Chart, stats: Optional[list] = None,
-          violations_out: Optional[list] = None, drag_out: Optional[list] = None) -> dict[int, list[TouchEvent]]:
-    frames = Frames(chart.block_areas)
+          violations_out: Optional[list] = None, drag_out: Optional[list] = None, *,
+          device_size=None, edge_px=0) -> dict[int, list[TouchEvent]]:
+    blocks = chart.block_areas
+    if device_size and (blocks.add or blocks.sub):
+        blocks = DeviceField(blocks, device_size, edge_px)
+    frames = Frames(blocks)
 
     print('正在统计帧...', end='')
     stdout.flush()
@@ -646,11 +677,12 @@ def solve(chart: Chart, stats: Optional[list] = None,
             if note.typ == Note.HOLD:
                 hold_ms = math.ceil(line.seconds(note.hold) * 1000)
                 frames[ms].add(Note.TAP, pos, alpha, ends, note_id)
+                # 首帧之后按实时长按目标补位，不能要求起点固定到下次周期 MOVE。
+                frames[ms].unallocated[0][-1].press_ms = 0
                 for offset in range(1, hold_ms + 1):
                     alpha = - line.angle(line.time((ms + offset) / 1000)) * math.pi / 180
                     ends_h = judge_line_ends(line.pos(line.time((ms + offset) / 1000)),
                                              line.angle(line.time((ms + offset) / 1000)))
-                    # HOLD 的 DRAG 严格跟随判定线，不传判定线约束也不做噪域避让
                     frames[ms + offset].add(Note.DRAG,
                                             line.pos_of(note, line.time((ms + offset) / 1000)),
                                             alpha, ends_h, note_id)
@@ -660,6 +692,26 @@ def solve(chart: Chart, stats: Optional[list] = None,
                 frames[ms].add(note.typ, pos, alpha, ends, note_id)
 
     print(f'统计完毕，当前谱面共计{len(frames)}帧')
+
+    if chart.block_areas.add or chart.block_areas.sub:
+        # 在分配指针之前调整独立 TAP，保持事件按时间排序。长按起点不移动。
+        for frame in list(frames):
+            for tap in list(frame.unallocated[0]):
+                if tap.press_ms != MIN_PRESS_MS:
+                    continue
+                for delta in (0, 8, -8, 16, -16, 24, -24, 32, -32):
+                    ms = frame.timestamp + delta
+                    if ms < 0:
+                        continue
+                    tap.planned, _ = find_clear_press(
+                        frame.blocks, ms, tap.pos, MIN_PRESS_MS, tap.line, MIN_DIST,
+                        -math.sin(tap.angle), math.cos(tap.angle))
+                    if tap.planned:
+                        if delta:
+                            frame.unallocated[0].remove(tap)
+                            tap.timestamp = ms
+                            frames[ms].unallocated[0].append(tap)
+                        break
 
     allocator = PointerAllocator(max_pointers=MAX_POINTERS)
 

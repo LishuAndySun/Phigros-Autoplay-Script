@@ -37,17 +37,17 @@ class BlockCompositionTests(unittest.TestCase):
         self.assertFalse(areas.blocked(640, 360, 10))
 
     def test_outgoing_easing_and_lookup_samples(self):
-        self.assertEqual(BlockArea._ease(0, .7), 0)
-        self.assertEqual(BlockArea._ease(1, .3), 1)
-        self.assertEqual(BlockArea._ease(2, .3), .3)
-        self.assertAlmostEqual(BlockArea._ease(6, .5), .25)
-        self.assertAlmostEqual(BlockArea._ease(7, .123), 1 - (1 - .12) ** 2 + .3 * ((1 - (1 - .13) ** 2) - (1 - (1 - .12) ** 2)))
+        self.assertEqual(BlockArea._ease(13, .7), 0)
+        self.assertEqual(BlockArea._ease(14, .3), 1)
+        self.assertEqual(BlockArea._ease(0, .3), .3)
+        self.assertAlmostEqual(BlockArea._ease(1, .5), .25)
+        self.assertAlmostEqual(BlockArea._ease(2, .123), 1 - (1 - .12) ** 2 + .3 * ((1 - (1 - .13) ** 2) - (1 - (1 - .12) ** 2)))
         data = make_block(.25, .75)
         data['scaleEvents'] = [
             {'time': 0, 'anchor': {'x': .5, 'y': .5}, 'scale': {'x': 1, 'y': 1}, 'easeTypeX': 0},
             {'time': 2, 'anchor': {'x': .5, 'y': .5}, 'scale': {'x': .1, 'y': 1}},
         ]
-        self.assertAlmostEqual(BlockArea(data).geometry(1)[2], 320)
+        self.assertAlmostEqual(BlockArea(data).geometry(1)[2], 176)
 
     def test_completed_anchor_deltas_accumulate(self):
         data = make_block(.4, .6)

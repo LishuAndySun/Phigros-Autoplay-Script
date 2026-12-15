@@ -21,7 +21,7 @@ from convert_rpe_to_org import ConversionError, require_resident_directory
 from extract import AssetsManager, Texture2D, TextAsset
 from solve import load_from_json, export_to_json
 from algo.verify_nf import PathReplanner, VirtualNoiseField
-from algo.touch_mapping import clamp_events_to_device, map_events_to_device
+from algo.touch_mapping import clamp_events_to_device, map_events_to_device, device_nf_hits
 
 
 def clear_answer_cache(chart_path: str):
@@ -34,6 +34,7 @@ LOOKAHEAD_MS = 120  # 主线程提前把事件交给发送线程的毫秒数
 
 
 def _log(msg: str):
+    # 始终以追加方式写入；本轮日志的初始化由 init_run_logs() 统一完成
     with open('sender.log', 'a', encoding='utf-8') as f:
         f.write(f'{time.strftime("%H:%M:%S")} {msg}\n')
 
@@ -49,6 +50,16 @@ class PerformanceDiagnostics:
         self.second_counts = defaultdict(lambda: [0, 0, 0])
         self.start_ns = time.perf_counter_ns()
         atexit.register(self.flush)
+
+    def reset(self):
+        '''丢弃上一轮尚未写盘的内存记录，并把计时基准对齐到本轮开始。'''
+        with self.lock:
+            self.records.clear()
+            self.samples.clear()
+            self.sample_counts.clear()
+            self.sample_max.clear()
+            self.second_counts.clear()
+            self.start_ns = time.perf_counter_ns()
 
     def record(self, kind, **fields):
         now = time.perf_counter_ns()
@@ -107,6 +118,21 @@ class PerformanceDiagnostics:
 
 
 _performance = PerformanceDiagnostics()
+
+
+def init_run_logs():
+    '''每次点击开始演奏时调用：清空旧日志(截断为写入模式)，本轮后续只追加。
+
+    两份日志必须同时初始化，避免只写其中一份时把另一份的历史内容覆盖掉。
+    '''
+    # 先清掉内存中残留的上一轮记录，随后以 'w' 截断文件建立本轮基准
+    _performance.reset()
+    for path in ('sender.log', _performance.path):
+        try:
+            with open(path, 'w', encoding='utf-8'):
+                pass
+        except OSError:
+            pass
 
 
 class TouchSender:
@@ -494,6 +520,9 @@ class App(ttk.Frame):
         try:
             import time
 
+            # 本轮开始：同步重置 sender.log 与 performance.log（截断旧内容，本轮内继续追加）
+            init_run_logs()
+
             chart_path = f'./Assets/Tracks/{self.song_id.get()}/Chart_{self.difficulty.get()}.json'
 
             chart = Chart.from_dict(json.load(open(chart_path)))
@@ -505,6 +534,8 @@ class App(ttk.Frame):
 
             clear_answer_cache(chart_path)
             algo_method = self.algo.get()
+            ctl = DeviceController()
+            device_size = ctl.device_size
             ans: dict
             if algo_method == 'algo1':
                 import algo.algo1
@@ -514,12 +545,13 @@ class App(ttk.Frame):
                 ans = algo.algo2.solve(chart)
             elif algo_method in ('algo3', 'algo3beta1'):
                 import algo.algo3
-                ans = algo.algo3.solve(chart)
+                skipped = []
+                ans = algo.algo3.solve(chart, stats=skipped, device_size=device_size,
+                                       edge_px=0 if self.ignore_vnf.get() else 85)
+                if skipped:
+                    _log(f'跳过 {len(skipped)} 个起点，时间(ms)={[r[0] for r in skipped]}')
             else:
                 raise ValueError(f'未知的规划方式: {algo_method}')
-
-            ctl = DeviceController()
-            device_size = ctl.device_size
 
             # 发送线程的时间参考点(perf_counter 秒)，微调延时后立即可见
             clock_ref = {'start': 0.0}
@@ -537,6 +569,11 @@ class App(ttk.Frame):
                 again = clamp_events_to_device(ans, device_size)
                 if again:
                     _log(f'VNF 重规划后越界截断: {again} 个触控点被拉回屏幕内')
+
+            if algo_method in ('algo3', 'algo3beta1') and (chart.block_areas.add or chart.block_areas.sub):
+                hits = device_nf_hits(ans, geo, chart.block_areas)
+                if hits:
+                    _log(f'警告：最终触控仍存在噪域冲突 (指针,起始ms,结束ms) {hits}')
 
             ans_iter = iter(sorted(ans.items()))
             run_id = time.strftime('%Y%m%d-%H%M%S')

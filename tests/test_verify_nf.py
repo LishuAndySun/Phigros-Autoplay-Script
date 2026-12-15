@@ -1569,7 +1569,7 @@ class TestVirtualNoiseField(unittest.TestCase):
                     positions = [(down, 7, 60, 85), (down, 8, 180, 120), (down, 9, 140, 1355),
                                  (move, 7, 76, 125), (move, 7, 92, 165), (move, 7, 108, 205),
                                  (up, 7, 108, 205), (up, 8, 180, 120), (up, 9, 140, 1355)]
-                self.assertEqual(packets, [(action.value, pointer, 2560 - x if mirror else x, y, 2560, 1440)
+                self.assertEqual(packets, [(action.value, pointer, 2560 - 1 - x if mirror else x, y, 2560, 1440)
                                            for action, pointer, x, y in positions])
 
 
