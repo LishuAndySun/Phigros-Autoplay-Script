@@ -1559,8 +1559,9 @@ class TestVirtualNoiseField(unittest.TestCase):
                 sender.running = True
                 sender.queue.put(None)
                 sender._loop()
-                packets = [struct.unpack(TOUCH_FMT, call.args[0])[1:7]
-                           for call in controller.control_socket.sendall.call_args_list]
+                packets = [packet[1:7]
+                           for call in controller.control_socket.sendall.call_args_list
+                           for packet in struct.iter_unpack(TOUCH_FMT, call.args[0])]
                 if ignore_vnf:
                     positions = [(down, 7, 60, 40), (down, 8, 180, 120), (down, 9, 140, 1400),
                                  (move, 7, 108, 160), (up, 7, 108, 160), (up, 8, 180, 120),

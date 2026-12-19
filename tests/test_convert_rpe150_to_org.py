@@ -58,12 +58,12 @@ class Rpe150NoteTests(unittest.TestCase):
         self.assertEqual(len(org['judgeLineList'][0]['notesAbove']), 1)
         self.assertIn('fake_notes_dropped: 1', notices)
 
-    def test_above_zero_is_treated_as_above(self):
+    def test_above_zero_is_treated_as_below(self):
         notes = [note(1, [0, 0, 1], [0, 1, 1], above=0)]
         org, notices = convert(chart([line(notes)]))
         entry = org['judgeLineList'][0]
-        self.assertEqual((len(entry['notesAbove']), len(entry['notesBelow'])), (1, 0))
-        self.assertIn('side_zero_notes_treated_above: 1', notices)
+        self.assertEqual((len(entry['notesAbove']), len(entry['notesBelow'])), (0, 1))
+        self.assertIn('side_zero_notes_treated_below: 1', notices)
 
     def test_above_two_stays_below(self):
         org, _ = convert(chart([line([note(1, [0, 0, 1], [0, 1, 1], above=2)])]))
@@ -253,6 +253,55 @@ class Rpe150OutputTests(unittest.TestCase):
         self.assertEqual(entry['numOfNotes'], 10)
         self.assertEqual(entry['numOfNotesAbove'] + entry['numOfNotesBelow'], 10)
         self.assertEqual(len(entry['notesAbove']) + len(entry['notesBelow']), 10)
+
+
+class MegamixMotionTests(unittest.TestCase):
+    def test_rpe_cubic_out_maps_to_signed_rotation(self):
+        from convert_rpe150_to_org import _eased_steps
+        spans = list(_eased_steps(0, 128, 0, -45, 8))
+        self.assertAlmostEqual(spans[15].last, -39.375)
+        self.assertEqual(spans[-1].last, -45)
+        self.assertTrue(all(s.start < s.end for s in spans))
+
+    def test_symmetric_motion_keeps_quarter_points(self):
+        from convert_rpe150_to_org import _eased_steps
+        spans = list(_eased_steps(0, 128, 100, 300, 7))
+        self.assertAlmostEqual(spans[7].last, 125)
+        self.assertAlmostEqual(spans[23].last, 275)
+
+
+class Rpe150PlaybackTests(unittest.TestCase):
+    def test_parent_rotates_position_but_angle_is_opt_in(self):
+        parent = line(layers=[layer(rotateEvents=[event([0,0,1], [4,0,1], 90, 90)])])
+        layers = [layer(moveXEvents=[event([0,0,1], [4,0,1], 100, 100)])]
+        org, _ = convert(chart([parent, line(father=0, layers=layers),
+                                line(father=0, layers=layers, rotateWithFather=True)]))
+        _, child, rotating = Chart.from_dict(org).judge_lines
+        self.assertAlmostEqual(child.angle(32), 0)
+        self.assertAlmostEqual(rotating.angle(32), -90)
+        self.assertAlmostEqual(child.pos(32)[1], 440)
+        self.assertEqual(child.pos(32), rotating.pos(32))
+
+    def rotation(self, *events):
+        org, _ = convert(chart([line(layers=[layer(rotateEvents=list(events))])]))
+        return Chart.from_dict(org).judge_lines[0]
+
+    def test_clamped_quadratic(self):
+        l = self.rotation(event([0,0,1], [4,0,1], 0, 120, easingType=5,
+                                easingLeft=0.5, easingRight=1))
+        self.assertAlmostEqual(l.angle(64), -50)
+
+    def test_bezier_inverts_time(self):
+        l = self.rotation(event([0,0,1], [4,0,1], 0, 100, bezier=1,
+                                bezierPoints=[0, 0, 0, 1]))
+        self.assertAlmostEqual(l.angle(16), -50, places=5)
+
+    def test_overlap_keeps_elapsed_progress(self):
+        l = self.rotation(event([0,0,1], [4,0,1], 0, 40),
+                          event([2,0,1], [6,0,1], 0, 100, easingType=5))
+        self.assertAlmostEqual(l.angle(96), -30)
+        self.assertAlmostEqual(l.angle(128), -25)
+        self.assertAlmostEqual(l.angle(160), -56.25)
 
 
 if __name__ == '__main__':

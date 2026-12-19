@@ -18,7 +18,7 @@ instead of rejecting the chart:
 * linear speed ramps -> constant "staircase" segments (ORG floors are linear);
 * ``isFake`` notes -> dropped (ORG autoplay has no fake notes);
 * ``yOffset`` -> ignored, or the note is dropped with ``--drop-yoffset``;
-* ``above: 0`` -> treated as ``above`` (above the judge line);
+* ``above: 0`` -> treated as below the judge line;
 * ``colorEvents``/``textEvents``/``scaleXEvents``/``scaleYEvents``/``inclineEvents``
   and the ``*Control`` chains -> ignored (visual only, already neutral here).
 
@@ -53,8 +53,6 @@ SPEED_STEP_TICKS = 4       # speed ramp: one constant segment per 4 ticks
 SPEED_STEP_LIMIT = 256     # hard cap per ramp
 CURVE_EPSILON = 2e-4       # max world-space deviation before a move/rotate is split
 CURVE_DEPTH = 7            # rotation-safe subdivision depth
-EASING_EPSILON = 2e-3      # max deviation of a linearised easing, relative to its range
-EASING_DEPTH = 9           # max bisection depth when linearising one easing curve
 BOUND_EPSILON = 1e-9       # tick tolerance when collapsing near-duplicate boundaries
 
 
@@ -73,110 +71,118 @@ def snapped(values):
     return collapsed
 
 
-_CURVE_BREAKS = {}
+# Phira prpr/src/parse.rs RPE_TWEEN_MAP, translated to convert_pec_to_org.easing IDs.
+RPE_EASING = (0, 1, 3, 2, 6, 5, 4, 7, 9, 8, 12, 11, 10, 13, 15, 14,
+              18, 17, 21, 20, 24, 23, 22, 25, 27, 26, 30, 29, 31, 28)
 
 
-def curve_breaks(kind):
-    """Normalised breakpoints approximating easing ``kind`` with straight lines.
+def _bezier(points, fraction):
+    """Invert the time component of a cubic Bezier, then evaluate its value."""
+    x1, y1, x2, y2 = points
 
-    The result only depends on the easing id, so every event with the same id shares
-    one precomputed table instead of being resampled at a fixed tick rate.
-    """
-    breaks = _CURVE_BREAKS.get(kind)
-    if breaks is None:
-        curve = lambda x: easing(kind, min(1.0, max(0.0, x)))
-        breaks = (1.0,) + tuple(_bisect_curve(curve, 0.0, 1.0, 0.0, 1.0, EASING_DEPTH))
-        _CURVE_BREAKS[kind] = breaks
-    return breaks
+    def sample(t, a, b):
+        u = 1 - t
+        return 3 * u * t * (u * a + t * b) + t ** 3
 
-
-def _bisect_curve(curve, left, right, first, last, depth):
-    if depth <= 0:
-        return ()
-    middle = (left + right) / 2
-    actual = curve(middle)
-    if abs(actual - (first + last) / 2) <= EASING_EPSILON * max(1e-12, abs(last - first)):
-        return ()
-    return (_bisect_curve(curve, left, middle, first, actual, depth - 1) + (middle,) +
-            _bisect_curve(curve, middle, right, actual, last, depth - 1))
+    lo, hi = 0., 1.
+    for _ in range(32):
+        mid = (lo + hi) / 2
+        if sample(mid, x1, x2) < fraction:
+            lo = mid
+        else:
+            hi = mid
+    return sample((lo + hi) / 2, y1, y2)
 
 
-def linearise(stats, kind, bezier):
-    """Return the easing id used to approximate an event, or ``None`` if it is linear.
-
-    ``None`` matters: a linear event becomes a single ORG span instead of being chopped
-    into ``MOTION_STEP_TICKS`` pieces, which keeps the output close to the source size.
-    A bezier curve cannot be represented at all, so it degrades to a straight line.
-    """
-    if bezier:
+def _curve(event, path, stats):
+    if event.get('bezier'):
+        points = event.get('bezierPoints') or []
+        if len(points) == 4:
+            points = tuple(number(v, path) for v in points)
+            stats['bezier_sampled'] += 1
+            return lambda x: _bezier(points, x)
         stats['bezier_linearised'] += 1
         return None
+    kind = event.get('easingType', 1)
     if kind in (0, 1):
         return None
-    if not 2 <= kind <= 31:
+    if not 2 <= kind < len(RPE_EASING):
         stats['unknown_easing_linearised'] += 1
         return None
     stats['easing_linearised'] += 1
-    return kind
+    tween = RPE_EASING[kind]
+    left, right = (min(1., max(0., number(event.get(k, v), path)))
+                   for k, v in [('easingLeft', 0), ('easingRight', 1)])
+    if left >= right or (left == 0 and right == 1):
+        return lambda x: easing(tween, x)
+    low = easing(tween, left)
+    delta = easing(tween, right) - low
+    if abs(delta) < 1e-12:
+        stats['degenerate_easing_linearised'] += 1
+        return None
+    return lambda x: (easing(tween, left + x * (right - left)) - low) / delta
 
 
 def parse_track(events, tempo, channel, address, stats):
-    """Build a :class:`Track` from RPE 150 events, degrading unsupported shapes."""
     segments = []
     previous_end = None
-    for index, event in enumerate(events or ()):
+    indexed = list(enumerate(events or ()))
+    if channel == 4:
+        indexed.sort(key=lambda item: beat(item[1]['startTime'], address))
+    for index, event in indexed:
         path = f'{address}/{index}'
-        start = tempo.tick(beat(event['startTime'], path))
+        original = tempo.tick(beat(event['startTime'], path))
         end = tempo.tick(beat(event['endTime'], path))
         first, last = (number(event[key], path) for key in ('start', 'end'))
-        if previous_end is not None and start < previous_end:
-            stats['overlapping_events_clipped'] += 1
-            start = previous_end
-        previous_end = max(end, previous_end or end)
+        start = original if previous_end is None else max(original, previous_end)
+        previous_end = max(start, end)
+        if start > original:
+            stats['overlapping_events_resolved'] += 1
         if channel == 4:
             if start >= end:
                 stats['zero_duration_speed_dropped'] += 1
                 continue
-            segments.extend(_speed_steps(start, end, first, last, stats))
+            kind = event.get('easingType', 1)
+            curve = _curve(event, path, stats) if kind > 1 and first != last else None
+            segments.extend(_speed_steps(start, end, first, first if kind == 0 else last, stats, curve))
+            segments.append(Segment(end, end, last, last))
             continue
         if start >= end or first == last:
-            segments.append(Segment(start, end, last, last))
+            segments.append(Segment(start, max(start, end), last, last))
             continue
-        kind = linearise(stats, event.get('easingType', 1), event.get('bezier', 0))
-        if kind is None:
-            segments.append(Segment(start, end, first, last))
+        curve = _curve(event, path, stats)
+        # Phira advances through motion keyframes in source order. A later
+        # overlapping event is already part-way through when it becomes visible.
+        if curve is None:
+            value = first + (last - first) * ((start - original) / (end - original))
+            segments.append(Segment(start, end, value, last))
         else:
-            segments.extend(_eased_steps(start, end, first, last, kind))
+            segments.extend(_eased_steps(original, end, first, last, event.get('easingType', 1),
+                                         curve=curve, visible=start))
     default = segments[0].first if segments else DEFAULTS[channel]
     return Track(tuple(segments), tuple(segment.start for segment in segments), default)
 
 
-def _eased_steps(start, end, first, last, kind):
-    """Emit linear spans along an easing curve using its shared breakpoint table."""
-    breaks = curve_breaks(kind)
-    curve = lambda x: easing(kind, min(1.0, max(0.0, x)))
-    span_length = end - start
-    limit = min(MOTION_STEP_LIMIT, max(1, math.ceil(span_length / MOTION_STEP_TICKS)))
-    if len(breaks) - 1 > limit:
-        # Extremely long event: fall back to an even split to bound the output size.
-        fractions = [index / limit for index in range(limit + 1)]
-    else:
-        fractions = (0.0,) + breaks
-    steps = []
-    for left, right in zip(fractions, fractions[1:]):
-        head = start + span_length * left
-        tail = start + span_length * right
-        steps.append(Segment(head, tail, curve(left), curve(right)))
-    steps[0] = Segment(steps[0].start, steps[0].end, first, steps[0].last)
-    steps[-1] = Segment(steps[-1].start, steps[-1].end, steps[-1].first, last)
-    for index in range(1, len(steps)):
-        steps[index] = Segment(steps[index].start, steps[index].end,
-                               steps[index - 1].last, steps[index].last)
-    return steps
+def _eased_steps(start, end, first, last, kind, *, curve=None, visible=None):
+    """Sample the original time domain even when a preceding event overlaps."""
+    if curve is None:
+        curve = lambda x: easing(RPE_EASING[kind], x)
+    duration = end - start
+    count = min(MOTION_STEP_LIMIT, max(4, math.ceil(duration / MOTION_STEP_TICKS)))
+    head = start if visible is None else visible
+    value = first if head == start else first + (last - first) * curve((head - start) / duration)
+    for i in range(1, count + 1):
+        fraction = i / count
+        tail = end if i == count else start + duration * fraction
+        if tail <= head:
+            continue
+        target = last if i == count else first + (last - first) * curve(fraction)
+        yield Segment(head, tail, value, target)
+        head, value = tail, target
 
 
-def _speed_steps(start, end, first, last, stats):
-    """Approximate a linear speed ramp with constant segments (ORG floors are linear)."""
+def _speed_steps(start, end, first, last, stats, curve=None):
+    """Approximate a speed ramp with constant segments (ORG floors are linear)."""
     if first == last:
         return [Segment(start, end, first, last)]
     stats['speed_ramps_staircased'] += 1
@@ -185,7 +191,8 @@ def _speed_steps(start, end, first, last, stats):
     for index in range(count):
         left = start + (end - start) * index / count
         right = start + (end - start) * (index + 1) / count
-        middle = first + (last - first) * ((index + 0.5) / count)
+        fraction = (index + 0.5) / count
+        middle = first + (last - first) * (curve(fraction) if curve else fraction)
         steps.append(Segment(left, right, middle, middle))
     return steps
 
@@ -197,9 +204,10 @@ def parse_note(note, tempo, path, stats, drop_yoffset):
         stats['fake_notes_dropped'] += 1
         return None
     side = note.get('above')
-    if side not in (1, 2):
-        stats['side_zero_notes_treated_above'] += 1
-        side = 1
+    if side == 0:
+        stats['side_zero_notes_treated_below'] += 1
+    elif side not in (1, 2):
+        stats['unknown_side_treated_below'] += 1
     if note.get('yOffset', 0) != 0:
         if drop_yoffset:
             stats['yoffset_notes_dropped'] += 1
@@ -264,7 +272,7 @@ def parse_chart(chart, stats, drop_yoffset):
                       (parse_note(raw, tempo, f'{path}/notes/{note_index}', stats, drop_yoffset)
                        for note_index, raw in enumerate(line.get('notes') or ()))
                       if note is not None)
-        lines.append(LineIR(parent, tuple(layers), notes))
+        lines.append(LineIR(parent, tuple(layers), notes, bool(line.get('rotateWithFather', False))))
 
     offset = number(meta.get('offset', 0), 'META/offset') / 1000
     return ChartIR(tempo, offset, tuple(lines), ())

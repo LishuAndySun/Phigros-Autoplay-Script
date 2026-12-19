@@ -183,13 +183,16 @@ class TouchSender:
             if wait < -0.1:
                 _log(f'批次 {ms}ms 晚发 {-wait * 1000:.0f}ms，队列剩余 {self.queue.qsize()}')
             t0 = time.perf_counter_ns()
-            for ev in events:
-                try:
-                    self.ctl.touch(*ev.pos, ev.action.value, pointer_id=ev.pointer)
-                except OSError:
-                    _performance.record('sender_error', run=run_id, ms=ms, error='OSError')
-                    self.running = False
-                    return
+            try:
+                if len(events) > 1 and hasattr(type(self.ctl), 'touch_batch'):
+                    self.ctl.touch_batch(events)
+                else:
+                    for ev in events:
+                        self.ctl.touch(*ev.pos, ev.action.value, pointer_id=ev.pointer)
+            except OSError:
+                _performance.record('sender_error', run=run_id, ms=ms, error='OSError')
+                self.running = False
+                return
             cost_ns = time.perf_counter_ns() - t0
             _performance.record('send', run=run_id, ms=ms, send_ns=cost_ns, event_count=len(events),
                                 lateness_ms=(time.perf_counter_ns() - submitted_ns) / 1_000_000 if submitted_ns else None)

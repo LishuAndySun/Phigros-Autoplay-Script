@@ -40,6 +40,22 @@ class NoiseRegression(unittest.TestCase):
         self.assertIn(85545, al.events)
         self.assertEqual(al.guard_failures, 0)
 
+    def test_rising_holds_rejoin_line_after_bottom_edge(self):
+        path = Path(__file__).resolve().parents[1] / 'Assets/Tracks/DesultorySignals.technoplanet.0/Chart_AT.json'
+        chart = Chart.from_dict(json.loads(path.read_bytes()))
+        for line in chart.judge_lines:
+            for notes in (line.notes_above, line.notes_below):
+                notes[:] = [n for n in notes if n.typ == a.Note.HOLD and
+                            round(line.seconds(n.time)*1000) == 4752]
+        events = a.solve(chart, device_size=(2400, 1080), edge_px=85)
+        for ms, expected in ((6000, 995/1.5), (7000, 635), (10000, 519)):
+            points = sorted(e.pos for e in events[ms])
+            self.assertEqual(len(points), 2)
+            for (x, y), target in zip(points, (435.2, 844.8)):
+                self.assertAlmostEqual(x, target, delta=1)
+                self.assertAlmostEqual(y, expected, delta=1)
+                self.assertFalse(self.field.blocked(x, y, ms/1000, 30))
+
     def test_two_holds_switch_to_widening_center(self):
         for x in (145, 1135):
             self.assertFalse(self.field.blocked(x, 393, 86.8, 30))
@@ -55,6 +71,25 @@ class NoiseRegression(unittest.TestCase):
                       88515: [a.TouchEvent((480,392), a.TouchAction.UP, 1)]}
             mapped, info = map_events_to_device(events, (2400,1080), mirror)
             self.assertEqual(device_nf_hits(mapped, info, self.blocks), [])
+
+    def test_double_flick_finishes_before_center_closes(self):
+        allocator = a.PointerAllocator()
+        frame = a.Frame(125891, self.field)
+        line = a.judge_line_ends((640, 576), 0)
+        for note_id, x in ((896, 527.636), (897, 751.948)):
+            frame.add(a.Note.FLICK, (x, 576), 0, line, note_id)
+        allocator.allocate(frame)
+        events = allocator.done()
+        self.assertFalse(allocator.skipped)
+        fingers = {e.pointer for e in events[125891] if e.action == a.TouchAction.DOWN}
+        self.assertEqual(len(fingers), 2)
+        for pid in fingers:
+            path = [(t, e) for t in sorted(events) for e in events[t] if e.pointer == pid]
+            self.assertEqual(path[-1][1].action, a.TouchAction.UP)
+            self.assertLess(path[-1][0], 125941)
+            self.assertGreaterEqual(path[-1][0] - path[0][0], a.MIN_PRESS_MS)
+            self.assertAlmostEqual(abs(path[-2][1].pos[1] - path[0][1].pos[1]), 100)
+        self.assertFalse(a.validate_pointer_paths(self.blocks, events))
 
     def test_sub_five_ms_bar(self):
         class Bar:

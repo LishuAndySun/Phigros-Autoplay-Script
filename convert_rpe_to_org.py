@@ -121,6 +121,7 @@ class LineIR:
     parent: int
     layers: tuple
     notes: tuple
+    rotate_with_parent: bool = True  # Preserve legacy strict-converter behaviour.
 
     def bounds(self, channels):
         return {bound for layer in self.layers for index in channels for bound in layer[index].bounds()}
@@ -254,7 +255,7 @@ def transform(chain, time, after):
         radians = math.radians(angle)
         world_x += local_x * math.cos(radians) + local_y * math.sin(radians)
         world_y += -local_x * math.sin(radians) + local_y * math.cos(radians)
-        angle += rotation
+        angle = angle + rotation if line.rotate_with_parent else rotation
     return world_x / 1350 + 0.5, world_y / 900 + 0.5, -angle
 
 

@@ -53,7 +53,7 @@ class InvalidNoteTests(unittest.TestCase):
         blocks = AlwaysBlocked()
         for i in range(5):
             alloc.allocate(tap(1000 + i * 10, blocks))
-        self.assertEqual(len(alloc.pointers), 10)
+        self.assertEqual(len(alloc.pointers), algo3.MAX_POINTERS)
         self.assertEqual(alloc.created_count, 0)
         self.assertEqual(len(alloc.skipped), 5)
         self.assertTrue(all(s[4] is PlacementFailure.NO_VALID_POSITION for s in alloc.skipped))
@@ -65,7 +65,7 @@ class InvalidNoteTests(unittest.TestCase):
         frame = make_frame(1000, blocks, [(Note.FLICK, (640.0, 360.0), 0.0)])
         alloc.allocate(frame)
         self.assertEqual(alloc.created_count, 0)
-        self.assertEqual(len(alloc.pointers), 10)
+        self.assertEqual(len(alloc.pointers), algo3.MAX_POINTERS)
         self.assertEqual(len(alloc.skipped), 1)
 
 
@@ -193,6 +193,47 @@ class IdentityAndReuseTests(unittest.TestCase):
         self.assertEqual(alloc.created_count, 0)
         self.assertEqual(alloc.reuse_count, 1)
         self.assertEqual(len(alloc.pointers), 1)
+
+
+class PlaybackRotationTests(unittest.TestCase):
+    def test_default_limit_25(self):
+        alloc = PointerAllocator()
+        alloc.allocate(make_frame(1000, empty_blocks(),
+                                  [(Note.TAP, (100 + i * 40, 360), 0) for i in range(26)]))
+        events = alloc.done()
+        algo3._rotate_pointer_ids(events)
+        self.assertEqual({e.pointer for e in events[1000]}, set(range(1000, 1025)))
+        self.assertEqual(len(alloc.skipped), 1)
+        self.assertEqual(alloc.skipped[0][-1], AllocFailure.POINTER_LIMIT_EXCEEDED)
+
+
+    def test_preserves_paths_and_avoids_immediate_reuse(self):
+        alloc = PointerAllocator()
+        for ms in range(1000, 1300, 45):
+            alloc.allocate(tap(ms, empty_blocks()))
+        events = alloc.done()
+        before = [(t, e.pos, e.action) for t in sorted(events) for e in events[t]]
+        algo3._rotate_pointer_ids(events)
+        self.assertEqual(before, [(t, e.pos, e.action) for t in sorted(events) for e in events[t]])
+        active, up = set(), {}
+        for t in sorted(events):
+            for e in events[t]:
+                if e.action == TouchAction.DOWN:
+                    self.assertNotIn(e.pointer, active)
+                    self.assertGreaterEqual(t - up.get(e.pointer, 0), algo3.PREFERRED_REUSE_GAP_MS)
+                    active.add(e.pointer)
+                else:
+                    active.remove(e.pointer)
+                    up[e.pointer] = t
+        self.assertFalse(active)
+
+    def test_full_pool_and_same_batch_reuse(self):
+        alloc = PointerAllocator(max_pointers_count=1)
+        for ms in (1000, 1040):
+            alloc.allocate(tap(ms, empty_blocks()))
+        events = alloc.done()
+        algo3._rotate_pointer_ids(events, 1)
+        self.assertEqual([e.pointer for e in events[1040]], [1000, 1000])
 
 
 if __name__ == '__main__':

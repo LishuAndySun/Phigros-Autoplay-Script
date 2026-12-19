@@ -145,6 +145,16 @@ class DeviceController:
                              x, y, *self.device_size, pressure, 0, 0)
         self.control_socket.sendall(packet)
 
+    def touch_batch(self, events):
+        """同一时刻的 scrcpy 消息按原顺序一次写入 TCP。"""
+        packets = bytearray()
+        for event in events:
+            packets.extend(struct.pack(TOUCH_FMT, MSG_TYPE_INJECT_TOUCH_EVENT,
+                                       event.action.value, event.pointer, *event.pos,
+                                       *self.device_size, 0xffff, 0, 0))
+        if packets:
+            self.control_socket.sendall(packets)
+
     def touch(self, x: int, y: int, action: int, pressure: int = 0xffff, pointer_id: int = GENERIC_FINGER_ID):
         self._send_touch(x, y, action, pressure, pointer_id)
 
