@@ -323,6 +323,8 @@ class App(ttk.Frame):
                                           command=self.sync_mode_changed)
         self.sync_mode1.grid(column=1, row=0)
         self.sync_mode2.grid(column=2, row=0)
+        ttk.Radiobutton(frm, text='自动同步 (Root)', variable=self.sync_mode, value=2,
+                        command=self.sync_mode_changed).grid(column=3, row=0)
 
         #ttk.Separator(orient='horizontal').pack(fill=X)
 
@@ -414,6 +416,9 @@ class App(ttk.Frame):
         if self.sync_mode.get() == 0:  # delay
             self.info_label['text'] = '请开始游戏，再暂停游戏，然后再点击上面的开始按钮'
             self.delay_input['state'] = 'normal'
+        elif self.sync_mode.get() == 2:
+            self.info_label['text'] = '请选好对应谱面，点击开始后在游戏中继续或重开'
+            self.delay_input['state'] = 'disabled'
         else:  # tap
             self.info_label['text'] = ''
             self.delay_input['state'] = 'disabled'
@@ -494,7 +499,7 @@ class App(ttk.Frame):
 
         try:
             self.difficulty.set(cache.get('cache', 'difficulty'))
-            self.algo_select['values'] = ['algo1', 'algo2', 'algo3']
+            self.algo_select['values'] = ['algo1', 'algo2', 'algo3', 'algo4']
         except configparser.NoOptionError:
             cache.set('cache', 'difficulty', '')
 
@@ -510,8 +515,43 @@ class App(ttk.Frame):
 
     def difficulty_selected(self, event):
     
-        self.algo_select['values'] = ['algo1', 'algo2', 'algo3']
+        self.algo_select['values'] = ['algo1', 'algo2', 'algo3', 'algo4']
 
+
+    def run_auto(self, ctl, events):
+        from auto_sync import Playback, Sampler
+        sampler = Sampler()
+        playback = Playback(ctl, events)
+        self.running = True
+        self.go.configure(text='停止自动同步', command=lambda: setattr(self, 'running', False))
+        sampler.thread.start()
+        next_ui = 0
+        try:
+            while self.running:
+                if sampler.error:
+                    raise sampler.error
+                sample = sampler.latest
+                now = time.perf_counter()
+                status = playback.tick(sample, now)
+                if now >= next_ui:
+                    self.info_label['text'] = '自动同步 · ' + status
+                    self.timer_label['text'] = self.format_elapsed(sample.seconds if sample else 0)
+                    self.update()
+                    next_ui = now + .033
+                time.sleep(.001)
+        except Exception as exc:
+            self.info_label['text'] = f'自动同步停止 · {exc}'
+            _log(f'自动同步错误 {exc!r}')
+        else:
+            self.sync_mode_changed()
+        finally:
+            self.running = False
+            try:
+                playback.release()
+            finally:
+                sampler.close()
+                ctl.close()
+                self.go.configure(text='开始!', command=self.run)
 
     def song_selected(self, event):
         self.difficulty_selected(event)
@@ -546,10 +586,13 @@ class App(ttk.Frame):
             elif algo_method == 'algo2':
                 import algo.algo2
                 ans = algo.algo2.solve(chart)
-            elif algo_method in ('algo3', 'algo3beta1'):
-                import algo.algo3
+            elif algo_method in ('algo3', 'algo3beta1', 'algo4'):
+                if algo_method == 'algo4':
+                    from algo import algo4 as planner
+                else:
+                    from algo import algo3 as planner
                 skipped = []
-                ans = algo.algo3.solve(chart, stats=skipped, device_size=device_size,
+                ans = planner.solve(chart, stats=skipped, device_size=device_size,
                                        edge_px=0 if self.ignore_vnf.get() else 85)
                 if skipped:
                     _log(f'跳过 {len(skipped)} 个起点，时间(ms)={[r[0] for r in skipped]}')
@@ -566,17 +609,20 @@ class App(ttk.Frame):
             if geo['clamped']:
                 _log(f'坐标越界截断: {geo["clamped"]} 个触控点被拉回屏幕内')
 
-            use_vnf = algo_method in ('algo3', 'algo3beta1') and not self.ignore_vnf.get()
+            use_vnf = algo_method in ('algo3', 'algo3beta1', 'algo4') and not self.ignore_vnf.get()
             if use_vnf:
                 ans = PathReplanner.replan_event_paths(ans, VirtualNoiseField(*device_size))
                 again = clamp_events_to_device(ans, device_size)
                 if again:
                     _log(f'VNF 重规划后越界截断: {again} 个触控点被拉回屏幕内')
 
-            if algo_method in ('algo3', 'algo3beta1') and (chart.block_areas.add or chart.block_areas.sub):
+            if algo_method in ('algo3', 'algo3beta1', 'algo4') and (chart.block_areas.add or chart.block_areas.sub):
                 hits = device_nf_hits(ans, geo, chart.block_areas)
                 if hits:
                     _log(f'警告：最终触控仍存在噪域冲突 (指针,起始ms,结束ms) {hits}')
+
+            if self.sync_mode.get() == 2:
+                return self.run_auto(ctl, ans)
 
             ans_iter = iter(sorted(ans.items()))
             run_id = time.strftime('%Y%m%d-%H%M%S')

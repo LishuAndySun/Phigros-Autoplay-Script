@@ -88,6 +88,83 @@ class DenseDragTests(unittest.TestCase):
         self.assertAlmostEqual((x-704)*math.cos(angle) + (y-569)*math.sin(angle), 0)
         self.assertTrue(any(e.action == TouchAction.DOWN for e in events[1148]))
 
+    def test_two_sided_drag_clears_overlapping_tap_and_hold(self):
+        import math
+        alloc = algo3.PointerAllocator()
+        alloc.now = 1000
+        line = SimpleNamespace(time=lambda t: t, angle=lambda t: 0,
+                               pos_of=lambda n, t: (n.x, 576))
+        for side in (-1, 1):
+            alloc.tap_times = [1156, 1156]
+            alloc.tap_targets = [(line, SimpleNamespace(typ=Note.TAP, x=640)),
+                                 (line, SimpleNamespace(typ=Note.HOLD, x=640 + side * 210))]
+            drag = algo3.SimpleNote(Note.DRAG, 1000, (640 + side * 116, 353), -math.pi / 2)
+            drag.side = side
+            drag.standalone_drag = True
+            x, y = alloc._avoid_early_tap(drag, drag.pos, BlockAreas([]))
+            self.assertGreater(side * (x - 640), 210 + 144)
+            self.assertAlmostEqual(y, 353)
+
+    def test_parallel_drag_uses_previous_line_before_tap(self):
+        frames = algo3.Frames(BlockAreas([]))
+        for t, x in [(1094, 1033), (1188, 788)]:
+            frames[t].add(Note.DRAG, (x, 570), 0)
+            drag = frames[t].unallocated[Note.DRAG - 1][-1]
+            drag.standalone_drag = True
+            drag.drag_line = object()
+        alloc = self.with_future_tap(1375, 727)
+        for frame in frames:
+            alloc.allocate(frame)
+        events = alloc.done()
+        self.assertEqual([(e.action, e.pointer) for e in events[1188]],
+                         [(TouchAction.MOVE, events[1094][0].pointer)])
+
+    @staticmethod
+    def with_future_tap(ms, x):
+        alloc = algo3.PointerAllocator()
+        line = SimpleNamespace(time=lambda t: t, angle=lambda t: 0,
+                               pos_of=lambda n, t: (x, 576))
+        alloc.tap_times = [ms]
+        alloc.tap_targets = [(line, SimpleNamespace(typ=Note.TAP))]
+        return alloc
+
+    def test_only_same_side_hold_covers_risky_stacked_drag(self):
+        for side, count in [(0, 1), (1, 2)]:
+            frames = algo3.Frames(BlockAreas([]))
+            frame = frames[1000]
+            frame.add(Note.TAP, (523, 400), 0, note_id=1, side=-side)
+            frame.unallocated[0][-1].press_ms = 0
+            frame.add(Note.DRAG, (523, 400), 0, note_id=2, side=side)
+            frame.unallocated[Note.DRAG - 1][-1].standalone_drag = True
+            alloc = self.with_future_tap(1187, 635)
+            alloc.allocate(frame)
+            self.assertEqual(len(alloc.events[1000]), count)
+
+    def test_risky_drag_reuses_finished_tap_before_hold(self):
+        frames = algo3.Frames(BlockAreas([]))
+        frames[1000].add(Note.TAP, (470, 360), 0)
+        frames[1094].add(Note.DRAG, (880, 360), 0)
+        drag = frames[1094].unallocated[Note.DRAG - 1][-1]
+        drag.standalone_drag = True
+        drag.drag_line = object()
+        alloc = self.with_future_tap(1177, 880)
+        alloc.tap_targets[0][1].typ = Note.HOLD
+        for frame in frames:
+            alloc.allocate(frame)
+        events = alloc.done()
+        self.assertEqual([(e.action, e.pointer, e.pos) for e in events[1094]],
+                         [(TouchAction.MOVE, events[1000][0].pointer, (880, 360))])
+
+    def test_parallel_drag_without_pointer_stays_inside_bar(self):
+        alloc = self.with_future_tap(1166, 492)
+        alloc.now = 1000
+        drag = algo3.SimpleNote(Note.DRAG, 1000, (591, 576), 0)
+        drag.standalone_drag = True
+        x, y = alloc._avoid_early_tap(drag, drag.pos, BlockAreas([]))
+        self.assertGreater(x - 492, 144)
+        self.assertLessEqual(x - 591, 64)
+        self.assertEqual(y, 576)
+
     def plan(self, gap=149):
         line = SimpleNamespace(
             notes_above=[Note(kind, t, x, 0, 1, 0) for kind, t, x in

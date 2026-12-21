@@ -144,9 +144,15 @@ def solve(chart: Chart) -> dict[int, list[TouchEvent]]:
 
     current_event_id = 0
     blocks = chart.block_areas
+    failed = {}
 
-    def safe(pos: tuple[float, float], t_ms: int, sa: float, ca: float) -> tuple[float, float]:
-        return blocks.free_point(recalc_pos(pos, sa, ca), t_ms / 1000, -sa, ca)
+    def safe(pos: tuple[float, float], t_ms: int, sa: float, ca: float):
+        if current_event_id in failed:
+            return None
+        point, reason = blocks.search_point(recalc_pos(pos, sa, ca), t_ms / 1000, -sa, ca)
+        if point is None:
+            failed[current_event_id] = (t_ms, reason)
+        return point
 
     def flick_pos(px: float, py: float, offset: int) -> tuple[float, float]:
         return px + math.sin(offset * math.pi / 10) * flick_scale_factor * sa, py + math.sin(
@@ -218,6 +224,14 @@ def solve(chart: Chart) -> dict[int, list[TouchEvent]]:
             current_event_id += 1
 
     print(f'统计完毕，当前谱面共计{len(frames)}帧')
+
+    if failed:
+        # Drop the entire gesture so a failed sample cannot leave a pointer down.
+        for ms in list(frames):
+            frames[ms] = [event for event in frames[ms] if event['i'] not in failed]
+            if not frames[ms]:
+                del frames[ms]
+        print(f'未找到安全触点，跳过 {len(failed)} 个音符，首个失败时间 {next(iter(failed.values()))[0]} ms')
 
     pointers = Pointers(0)
 
