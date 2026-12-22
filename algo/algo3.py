@@ -999,6 +999,21 @@ def _solve(chart, allocator, stats, violations_out, drag_out, device_size, edge_
         ends = judge_line_ends(line.pos(note.time), line.angle(note.time))
         if note.typ == Note.HOLD:
             hold_ms = math.ceil(line.seconds(note.hold) * 1000)
+            # 毫秒取整可能把长按起点放到噪域解除前一帧。仅在下一毫秒
+            # 原位解封且存在合法起按点时推迟起点，保留原定尾端。
+            if (hold_ms > 1 and ms < line.seconds(note.time) * 1000
+                    and not _point_clear(blocks, ms, *pos)
+                    and _point_clear(blocks, ms + 1, *pos)):
+                t = line.time((ms + 1) / 1000)
+                shifted = line.pos_of(note, t)
+                angle = -math.radians(line.angle(t))
+                shifted_ends = judge_line_ends(line.pos(t), line.angle(t))
+                candidate, _ = find_clear_press(blocks, ms + 1, shifted, 0, shifted_ends,
+                                                MIN_DIST, -math.sin(angle), math.cos(angle))
+                if candidate is not None:
+                    ms += 1
+                    hold_ms -= 1
+                    pos, alpha, ends = shifted, angle, shifted_ends
             allocator.add_hold(frames, ms, line, note, pos, alpha, ends, note_id, side, hold_ms)
         elif note.typ == Note.FLICK:
             frames[ms + flick_start].add(Note.FLICK, pos, alpha, ends, note_id, side)
