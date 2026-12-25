@@ -70,6 +70,21 @@ class ChartImportTests(unittest.TestCase):
             self.assertTrue(any(notice.startswith('easing_linearised') for notice in notices))
             self.assertFalse(any('UnsupportedVersion' in notice for notice in notices))
 
+    def test_rpe160_with_time_tags_and_eased_motion(self):
+        from chart_import import convert_chart_file
+
+        event = dict(startTime=[0, 0, 1], endTime=[1, 0, 1], start=0, end=100, easingType=2)
+        data = dict(META=dict(RPEVersion=160, offset=0), timeTags=[dict(name='p1', time=[0, 0, 1])],
+                    BPMList=[dict(bpm=126, startTime=[0, 0, 1])],
+                    judgeLineList=[dict(eventLayers=[dict(moveXEvents=[event])], notes=[])])
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            source = Path(directory) / 'Chart_IN_IC.json'
+            source.write_text(json.dumps(data))
+            output = source.with_name('Chart_IN.json')
+            notices = convert_chart_file(source, output)
+            self.assertIn('easing_linearised: 1', notices)
+            self.assertEqual(json.loads(output.read_text())['formatVersion'], 3)
+
     def test_rpe160_still_uses_the_strict_converter(self):
         from chart_import import _rpe_version
 

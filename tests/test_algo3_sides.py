@@ -45,3 +45,31 @@ class TwoSidedTests(unittest.TestCase):
     def test_drag_and_two_taps(self):
         batch = plan(line([2], [], 180), line([1], [1]))[1000]
         self.assertEqual(len({e.pos for e in batch}), 3)
+
+
+class OpposedChordsTests(unittest.TestCase):
+    def test_repeated_columns_keep_three_separate_drag_pointers(self):
+        from algo import algo4
+
+        lines = []
+        for t, x in [(1000, 256), (1234, 640), (1469, 1024)]:
+            for angle, kinds in [(90, [2, 2, 2]), (-90, [3, 1, 3])]:
+                column = line(kinds, [], angle)
+                for n, y in zip(column.notes_above, (150, 360, 570)):
+                    n.time = t
+                    n.x = y
+                    n.hold = 900 if n.typ == Note.HOLD else 0
+                column.pos = lambda t, x=x: (x, 360)
+                column.pos_of = lambda n, t=None, x=x: (x, n.x)
+                lines.append(column)
+        chart = SimpleNamespace(judge_lines=lines, block_areas=BlockAreas([]))
+        for planner in (algo3, algo4):
+            events = planner.solve(chart)
+            ids = {e.pointer for e in events[1000] if e.pos[0] < 256}
+            self.assertEqual(len(ids), 3)
+            for t, x in [(1234, 640), (1469, 1024)]:
+                downs = [e for e in events[t] if e.action == TouchAction.DOWN]
+                self.assertEqual(len(downs), 3)
+                self.assertTrue(all(e.pos[0] > x for e in downs))
+                self.assertEqual({e.pointer for e in events[t]
+                                  if e.action == TouchAction.MOVE and e.pos[0] == x - 116}, ids)

@@ -913,6 +913,46 @@ def _separate_flick_chords(frames: Frames):
         flicks.clear()
 
 
+def _link_opposed_chords(frames):
+    """连续双面和弦沿各自黄条轨道移动，另一面的 Tap/Hold 仍独立按下。"""
+    previous = []
+    for frame in frames:
+        drags = [d for d in frame.unallocated[Note.DRAG - 1] if d.side and d.standalone_drag]
+        if len(drags) < 2:
+            continue
+        heads = frame.unallocated[Note.TAP - 1] + frame.unallocated[Note.HOLD - 1]
+        # 两面法线相反，抵消分离距离后必须是同一个谱面位置。
+        def origin(n, distance):
+            return (n.pos[0] + n.side * distance * math.sin(n.angle),
+                    n.pos[1] - n.side * distance * math.cos(n.angle))
+
+        paired = [d for d in drags if any(
+            h.side and h.side * d.side * math.cos(h.angle - d.angle) < -0.999
+            and math.dist(origin(h, MIN_DIST + 4), origin(d, MIN_DIST + 36)) < 1
+            for h in heads)]
+        if len(paired) == len(previous) and len(paired) >= 2:
+            for target in paired:
+                ca, sa = math.cos(target.angle), math.sin(target.angle)
+                for source in previous:
+                    gap = target.timestamp - source.timestamp
+                    if (source.next_drag or source.side != target.side
+                            or not MIN_PRESS_MS <= gap <= min(260, release_ms - 1)
+                            or math.cos(source.angle - target.angle) < 0.999):
+                        continue
+                    dx, dy = target.pos[0] - source.pos[0], target.pos[1] - source.pos[1]
+                    if abs(dx * ca + dy * sa) > 8 or math.hypot(dx, dy) > 480:
+                        continue
+                    if (_segment_clear(frame.blocks, source.timestamp, source.pos,
+                                       target.timestamp, target.pos)
+                            and all(_point_clear(frame.blocks, t, *source.pos)
+                                    for t in range(source.timestamp, target.timestamp))):
+                        source.next_drag = target
+                        target.planned = target.pos
+                        target.drag_dwell_ms = 17
+                        break
+        previous = paired
+
+
 def _link_dense_drags(frames: Frames):
     """同列 Tap → Drag → Tap 时延续第一次按压，避免为黄条重新按下。"""
     taps = [n for f in frames for n in f.unallocated[Note.TAP - 1] if not n.side and n.press_ms == MIN_PRESS_MS]
@@ -1046,6 +1086,7 @@ def _solve(chart, allocator, stats, violations_out, drag_out, device_size, edge_
                         break
 
     _link_dense_drags(frames)
+    _link_opposed_chords(frames)
     _separate_flick_chords(frames)
     for line, note, _, ms, *_ in sorted(starts, key=lambda item: item[3]):
         if note.typ in (Note.TAP, Note.HOLD) and hasattr(line, 'time'):

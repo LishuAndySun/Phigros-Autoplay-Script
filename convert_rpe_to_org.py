@@ -25,6 +25,10 @@ class ConversionError(ValueError):
     pass
 
 
+class NonlinearEvent(ConversionError):
+    pass
+
+
 class UnsupportedVersion(ConversionError):
     pass
 
@@ -155,8 +159,8 @@ def parse_track(events, tempo, channel, path, notices):
         if channel == 4 and start == end:
             notices.append(f'{address}: zero-duration speed event has zero integral; ORG omits the point value')
             continue
-        require(first == last or (event.get('easingType', 1) == 1 and event.get('bezier', 0) == 0),
-                address, 'nonlinear event cannot be represented by ORG linear events')
+        if first != last and (event.get('easingType', 1) != 1 or event.get('bezier', 0) != 0):
+            raise NonlinearEvent(f'{address}: nonlinear event cannot be represented by ORG linear events')
         require(start < end or first == last, address, 'zero-duration transition is ambiguous')
         if first == last:
             segments.append(Segment(start, end, first, last))
@@ -191,9 +195,11 @@ def parse_rpe(chart):
     if type(version) is not int or version != 160:
         raise UnsupportedVersion(f'expected RPEVersion 160, got {version!r}')
     check_fields(chart, {'META', 'BPMList', 'judgeLineList', 'judgeLineGroup', 'chartTime',
-                         'multiScale', 'multiLineString', 'camera', 'cameraEvents'}, '/')
+                         'timeTags', 'multiScale', 'multiLineString', 'camera', 'cameraEvents'}, '/')
     tempo = TempoMap.parse(chart['BPMList'])
     notices = []
+    if chart.get('timeTags'):
+        notices.append('top_level_time_tags_ignored: 1')
     if len(tempo.beats) > 1:
         notices.append('BPMList: tempo changes encoded in event and note times using a constant ORG BPM')
     lines = []

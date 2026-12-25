@@ -219,11 +219,11 @@ def parse_note(note, tempo, path, stats, drop_yoffset):
                   number(note['positionX'], path), number(note['speed'], path), {})
 
 
-def parse_chart(chart, stats, drop_yoffset):
+def parse_chart(chart, stats, drop_yoffset, expected_version=RPE_VERSION):
     meta = chart.get('META') or {}
     version = meta.get('RPEVersion')
-    if version != RPE_VERSION:
-        raise ConversionError(f'META/RPEVersion: expected {RPE_VERSION}, got {version!r}')
+    if version != expected_version:
+        raise ConversionError(f'META/RPEVersion: expected {expected_version}, got {version!r}')
     if chart.get('timeTags'):
         stats['top_level_time_tags_ignored'] += 1
 
@@ -388,10 +388,10 @@ def emit_line(line, chain, bpm, path, stats):
                 judgeLineDisappearEvents=_coalesce(disappear))
 
 
-def convert(chart, drop_yoffset=False):
-    """Return ``(org_chart, notices)`` for a parsed RPE 150 chart."""
+def convert(chart, drop_yoffset=False, *, expected_version=RPE_VERSION):
+    """Return ``(org_chart, notices)`` for a parsed RPE chart."""
     stats = Counter()
-    ir = parse_chart(chart, stats, drop_yoffset)
+    ir = parse_chart(chart, stats, drop_yoffset, expected_version)
     bpm = float(ir.tempo.bpms[0])
     lines = [emit_line(line, ancestry(ir.lines, index), bpm, f'judgeLineList/{index}', stats)
              for index, line in enumerate(ir.lines)]
@@ -401,14 +401,15 @@ def convert(chart, drop_yoffset=False):
     return org, notices
 
 
-def convert_file(source, output, drop_yoffset=False):
+def convert_file(source, output, drop_yoffset=False, *, expected_version=RPE_VERSION):
     output = output.absolute()
     require('..' not in output.parts and not output.name.endswith('.icloud'),
             str(output), 'invalid output path')
     require_resident_directory(output.parent)
     if os.path.lexists(output):
         raise FileExistsError(output)
-    chart, notices = convert(json.loads(local_source(source.absolute())), drop_yoffset)
+    chart, notices = convert(json.loads(local_source(source.absolute())), drop_yoffset,
+                             expected_version=expected_version)
     payload = json.dumps(chart, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
     with TemporaryDirectory(dir=output.parent) as directory:
         staged = Path(directory) / output.name
